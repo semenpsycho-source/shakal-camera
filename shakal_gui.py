@@ -28,9 +28,9 @@ ENV_PATH = HERE / ".env"
 load_dotenv(ENV_PATH)
 
 DEFAULTS = {
-    "source_mode": "RTSP-поток",
+    "connection_type": "rtsp" if os.getenv("RTSP_URL", "").strip() else "webcam",
     "rtsp_url": os.getenv("RTSP_URL", ""),
-    "camera_index": 0,
+    "webcam_index": 0,
     "width": 640,
     "height": 360,
     "pixel_w": 120,
@@ -50,6 +50,18 @@ def load_config():
             loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 data.update(loaded)
+                # Миграция со старого формата (source_mode/camera_index).
+                if "connection_type" not in loaded:
+                    if loaded.get("source_mode", "").startswith("Веб-камера"):
+                        data["connection_type"] = "webcam"
+                        try:
+                            data["webcam_index"] = int(str(loaded.get("source_mode", "")).split()[-1])
+                        except ValueError:
+                            pass
+                    elif loaded.get("source_mode") == "RTSP-поток" or loaded.get("rtsp_url", "").strip():
+                        data["connection_type"] = "rtsp"
+                    else:
+                        data["connection_type"] = "webcam"
         except Exception:
             pass
     return data
@@ -64,6 +76,33 @@ def save_config(data):
         pass
 
 
+def enumerate_cameras():
+    """Возвращает список (index, name) доступных веб-камер."""
+    result = []
+    # Пытаемся получить реальные имена через DirectShow (pygrabber), если он есть.
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+
+        graph = FilterGraph()
+        devices = graph.get_input_devices()
+        for i, name in enumerate(devices):
+            result.append((i, str(name).strip() or f"Камера {i}"))
+        if result:
+            return result
+    except Exception:
+        pass
+
+    # Запасной вариант: пробуем индексы 0..9 через OpenCV.
+    for i in range(10):
+        cap = cv2.VideoCapture(i)
+        if cap.isOpened():
+            ret, _ = cap.read()
+            if ret:
+                result.append((i, f"Камера {i}"))
+            cap.release()
+    return result
+
+
 class ShakalApp:
     def __init__(self, root):
         self.root = root
@@ -75,6 +114,8 @@ class ShakalApp:
         self.running = False
         self.worker = None
         self.stop_event = threading.Event()
+        self.cameras = []  # список (index, name)
+        self.webcam_name_to_index = {}
 
         self._build_ui()
         self._load_into_ui()
@@ -85,26 +126,47 @@ class ShakalApp:
     def _build_ui(self):
         pad = {"padx": 10, "pady": 5}
 
-        # Источник
-        src = ttk.LabelFrame(self.root, text="Источник видео")
-        src.pack(fill="x", **pad)
+        # Источник: два блока рядом (колонки)
+        src_frame = ttk.Frame(self.root)
+        src_frame.pack(fill="x", **pad)
 
-        ttk.Label(src, text="Режим:").grid(row=0, column=0, sticky="w", padx=5, pady=5)
-        self.source_mode = tk.StringVar()
-        self.source_combo = ttk.Combobox(
-            src,
-            textvariable=self.source_mode,
-            values=["RTSP-поток"] + [f"Веб-камера {i}" for i in range(6)],
-            state="readonly",
-            width=24,
+        # Левая колонка: Айпи-камера (RTSP)
+        ip_col = ttk.LabelFrame(src_frame, text="Айпи-камера (RTSP)")
+        ip_col.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        self.conn_type = tk.StringVar(value=self.cfg.get("connection_type", "rtsp"))
+        self.rb_ip = ttk.Radiobutton(
+            ip_col, text="Айпи-камера (RTSP)", variable=self.conn_type,
+            value="rtsp", command=self._on_conn_change,
         )
-        self.source_combo.grid(row=0, column=1, sticky="w", padx=5, pady=5)
-        self.source_combo.bind("<<ComboboxSelected>>", self._on_source_change)
+        self.rb_ip.pack(anchor="w", padx=5, pady=(5, 2))
 
-        ttk.Label(src, text="RTSP URL:").grid(row=1, column=0, sticky="w", padx=5, pady=5)
-        self.rtsp_var = tk.StringVar()
-        self.rtsp_entry = ttk.Entry(src, textvariable=self.rtsp_var, width=46)
-        self.rtsp_entry.grid(row=1, column=1, columnspan=2, sticky="w", padx=5, pady=5)
+        ttk.Label(ip_col, text="RTSP-адрес:").pack(anchor="w", padx=5, pady=(2, 2))
+        self.rtsp_var = tk.StringVar(value=self.cfg.get("rtsp_url", ""))
+        self.rtsp_entry = ttk.Entry(ip_col, textvariable=self.rtsp_var, width=34)
+        self.rtsp_entry.pack(fill="x", padx=5, pady=(0, 8))
+
+        # Правая колонка: Веб-камера
+        web_col = ttk.LabelFrame(src_frame, text="Веб-камера")
+        web_col.pack(side="left", fill="both", expand=True, padx=(5, 0))
+
+        self.rb_web = ttk.Radiobutton(
+            web_col, text="Веб-камера", variable=self.conn_type,
+            value="webcam", command=self._on_conn_change,
+        )
+        self.rb_web.pack(anchor="w", padx=5, pady=(5, 2))
+
+        cam_row = ttk.Frame(web_col)
+        cam_row.pack(fill="x", padx=5, pady=(2, 2))
+        self.webcam_var = tk.StringVar()
+        self.webcam_combo = ttk.Combobox(
+            cam_row, textvariable=self.webcam_var, state="readonly", width=24,
+        )
+        self.webcam_combo.pack(side="left", fill="x", expand=True)
+        self.refresh_btn = ttk.Button(cam_row, text="Обновить", command=self._refresh_cameras)
+        self.refresh_btn.pack(side="left", padx=(5, 0))
+
+        ttk.Label(web_col, text=" ").pack(pady=(0, 4))
 
         # Настройки виртуальной камеры
         vc = ttk.LabelFrame(self.root, text="Виртуальная камера")
@@ -176,7 +238,7 @@ class ShakalApp:
 
     def _load_into_ui(self):
         c = self.cfg
-        self.source_mode.set(c.get("source_mode", "RTSP-поток"))
+        self.conn_type.set(c.get("connection_type", "webcam" if not c.get("rtsp_url", "").strip() else "rtsp"))
         self.rtsp_var.set(c.get("rtsp_url", ""))
         self.res_var.set(f"{c.get('width', 640)}x{c.get('height', 360)}")
         self.backend_var.set(c.get("backend", "unitycapture"))
@@ -186,28 +248,63 @@ class ShakalApp:
         self.color_levels.set(c.get("color_levels", 6))
         self.contrast.set(c.get("contrast", 1.4))
         self.target_fps.set(c.get("target_fps", 12))
-        self._on_source_change()
+        self._on_conn_change()
+        # Запускаем поиск камер после отрисовки окна.
+        self.root.after(200, self._refresh_cameras)
 
-    def _on_source_change(self, event=None):
-        mode = self.source_mode.get()
-        if mode == "RTSP-поток":
+    def _on_conn_change(self):
+        if self.conn_type.get() == "rtsp":
             self.rtsp_entry.configure(state="normal")
+            self.webcam_combo.configure(state="disabled")
+            self.refresh_btn.configure(state="disabled")
         else:
             self.rtsp_entry.configure(state="disabled")
+            self.webcam_combo.configure(state="readonly")
+            self.refresh_btn.configure(state="normal")
+
+    def _refresh_cameras(self):
+        self._set_status("Поиск веб-камер...")
+        self.refresh_btn.configure(state="disabled")
+
+        def worker():
+            cams = enumerate_cameras()
+            self.root.after(0, lambda: self._apply_cameras(cams))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_cameras(self, cams):
+        self.cameras = cams
+        self.webcam_name_to_index = {name: idx for idx, name in cams}
+        names = [name for _, name in cams]
+        self.webcam_combo["values"] = names
+        if not names:
+            self.webcam_var.set("")
+            self._set_status("Веб-камеры не найдены.")
+            self.refresh_btn.configure(state="disabled")
+            return
+        # Выбираем сохранённую камеру, если она есть, иначе первую.
+        wanted = self.cfg.get("webcam_index", None)
+        chosen_name = None
+        for idx, name in cams:
+            if wanted is not None and idx == wanted:
+                chosen_name = name
+                break
+        if chosen_name is None:
+            chosen_name = names[0]
+        self.webcam_var.set(chosen_name)
+        self._set_status("Готово")
+        self.refresh_btn.configure(state="normal")
+        self._on_conn_change()
 
     def _collect_config(self):
         w, h = self.res_var.get().split("x")
-        mode = self.source_mode.get()
-        camera_index = 0
-        if mode != "RTSP-поток":
-            try:
-                camera_index = int(mode.split()[-1])
-            except ValueError:
-                camera_index = 0
+        conn = self.conn_type.get()
+        selected_name = self.webcam_var.get()
+        camera_index = self.webcam_name_to_index.get(selected_name, 0)
         data = {
-            "source_mode": mode,
+            "connection_type": conn,
             "rtsp_url": self.rtsp_var.get().strip(),
-            "camera_index": camera_index,
+            "webcam_index": camera_index,
             "width": int(w),
             "height": int(h),
             "pixel_w": int(self.pixel_w.get()),
@@ -220,8 +317,8 @@ class ShakalApp:
         }
         return data
 
-    def _set_status(self, msg):
-        self.root.after(0, lambda: self.status_var.set(msg))
+    def _set_status(self, text):
+        self.root.after(0, lambda: self.status_var.set(text))
 
     # ---------- processing ----------
 
@@ -229,8 +326,11 @@ class ShakalApp:
         if self.running:
             return
         cfg = self._collect_config()
-        if cfg["source_mode"] == "RTSP-поток" and not cfg["rtsp_url"]:
-            messagebox.showwarning("Шакал-камера", "Укажите RTSP URL камеры.")
+        if cfg["connection_type"] == "rtsp" and not cfg["rtsp_url"]:
+            messagebox.showwarning("Шакал-камера", "Укажите RTSP-адрес камеры.")
+            return
+        if cfg["connection_type"] == "webcam" and not self.cameras:
+            messagebox.showwarning("Шакал-камера", "Веб-камера не выбрана. Нажми «Обновить» или подключи камеру.")
             return
         save_config(cfg)
         self.cfg = cfg
@@ -264,14 +364,16 @@ class ShakalApp:
         )
 
         # Открытие источника
-        if cfg["source_mode"] == "RTSP-поток":
+        if cfg["connection_type"] == "rtsp":
             cap = cv2.VideoCapture(cfg["rtsp_url"], cv2.CAP_FFMPEG)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         else:
-            cap = cv2.VideoCapture(cfg["camera_index"])
+            cap = cv2.VideoCapture(cfg["webcam_index"])
 
         if not cap.isOpened():
-            raise RuntimeError("Не удалось открыть источник видео")
+            if cfg["connection_type"] == "rtsp":
+                raise RuntimeError("Не удалось открыть RTSP-поток. Проверьте адрес и камеру.")
+            raise RuntimeError("Веб-камера не найдена или недоступна. Проверьте подключение и нажмите «Обновить».")
 
         width = cfg["width"]
         height = cfg["height"]
@@ -285,7 +387,7 @@ class ShakalApp:
             reader_thread = None
             latest = {"frame": None, "ret": False, "lock": threading.Lock(), "running": True}
 
-            if cfg["source_mode"] == "RTSP-поток":
+            if cfg["connection_type"] == "rtsp":
                 def _update():
                     while latest["running"] and not self.stop_event.is_set():
                         ret, frame = cap.read()
@@ -302,7 +404,7 @@ class ShakalApp:
             while not self.stop_event.is_set():
                 start = time.time()
 
-                if cfg["source_mode"] == "RTSP-поток":
+                if cfg["connection_type"] == "rtsp":
                     with latest["lock"]:
                         ret = latest["ret"]
                         frame = latest["frame"].copy() if latest["frame"] is not None else None
@@ -349,6 +451,7 @@ class ShakalApp:
 def main():
     root = tk.Tk()
     app = ShakalApp(root)
+    root.destroy? 
     root.mainloop()
 
 
