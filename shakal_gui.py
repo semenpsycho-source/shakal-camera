@@ -451,7 +451,6 @@ class ShakalApp:
 def main():
     root = tk.Tk()
     app = ShakalApp(root)
-    root.destroy? 
     root.mainloop()
 
 
