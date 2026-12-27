@@ -117,6 +117,22 @@ class ShakalApp:
         self.root.title("Шакал-камера")
         self.root.geometry("560x720")
         self.root.resizable(False, False)
+        import os
+        _icon_ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+        _icon_png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
+        try:
+            if os.path.exists(_icon_ico):
+                self.root.iconbitmap(_icon_ico)
+        except Exception:
+            pass
+        try:
+            if os.path.exists(_icon_png) and _PIL_OK:
+                from PIL import Image, ImageTk
+                _img = Image.open(_icon_png)
+                self._icon_photo = ImageTk.PhotoImage(_img)
+                self.root.iconphoto(True, self._icon_photo)
+        except Exception:
+            pass
 
         self.cfg = load_config()
         self.running = False

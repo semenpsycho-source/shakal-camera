@@ -85,6 +85,7 @@ $shortcut.TargetPath = $venvPythonw
 $shortcut.Arguments = "`"shakal_gui.py`""
 $shortcut.WorkingDirectory = $root
 $shortcut.Description = "Shakal Camera"
+$shortcut.IconLocation = "$root\assets\icon.ico"
 $shortcut.Save()
 Write-Ok "Ярлык: $shortcutPath"
 
