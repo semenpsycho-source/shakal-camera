@@ -17,6 +17,11 @@ from dotenv import load_dotenv
 
 try:
     import tkinter as tk
+    try:
+        from PIL import Image, ImageTk
+        _PIL_OK = True
+    except Exception:
+        _PIL_OK = False
     from tkinter import ttk, messagebox
 except Exception as exc:  # pragma: no cover
     raise SystemExit("Tkinter недоступен: " + str(exc))
@@ -120,8 +125,10 @@ class ShakalApp:
         self.cameras = []  # список (index, name)
         self.webcam_name_to_index = {}
 
+        self.container = ttk.Frame(self.root)
         self._build_ui()
         self._load_into_ui()
+        self._setup_background()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------- UI ----------
@@ -130,7 +137,7 @@ class ShakalApp:
         pad = {"padx": 10, "pady": 5}
 
         # Источник: два блока рядом (колонки)
-        src_frame = ttk.Frame(self.root)
+        src_frame = ttk.Frame(self.container)
         src_frame.pack(fill="x", **pad)
 
         # Левая колонка: Айпи-камера (RTSP)
@@ -172,7 +179,7 @@ class ShakalApp:
         ttk.Label(web_col, text=" ").pack(pady=(0, 4))
 
         # Настройки виртуальной камеры
-        vc = ttk.LabelFrame(self.root, text="Виртуальная камера")
+        vc = ttk.LabelFrame(self.container, text="Виртуальная камера")
         vc.pack(fill="x", **pad)
 
         ttk.Label(vc, text="Разрешение:").grid(row=0, column=0, sticky="w", padx=5, pady=5)
@@ -198,7 +205,7 @@ class ShakalApp:
         self.backend_combo.grid(row=0, column=3, sticky="w", padx=5, pady=5)
 
         # Пиксельный эффект
-        eff = ttk.LabelFrame(self.root, text="Пиксельный эффект")
+        eff = ttk.LabelFrame(self.container, text="Пиксельный эффект")
         eff.pack(fill="x", **pad)
 
         self.pixel_w = tk.IntVar()
@@ -227,7 +234,7 @@ class ShakalApp:
             val.grid(row=i, column=2, sticky="w", padx=5, pady=3)
 
         # Кнопки
-        btns = ttk.Frame(self.root)
+        btns = ttk.Frame(self.container)
         btns.pack(fill="x", **pad)
         self.start_btn = ttk.Button(btns, text="Старт", command=self.start)
         self.start_btn.pack(side="left", padx=5)
@@ -236,8 +243,36 @@ class ShakalApp:
 
         # Строка статуса
         self.status_var = tk.StringVar(value="Готово")
-        status = ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w")
+        status = ttk.Label(self.container, textvariable=self.status_var, relief="sunken", anchor="w")
         status.pack(fill="x", side="bottom", ipady=4, padx=10, pady=10)
+
+    def _setup_background(self):
+        # Place container over a background image canvas
+        try:
+            if not _PIL_OK:
+                self.container.pack(fill="both", expand=True)
+                return
+            import os
+            bg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "background.jpg")
+            if not os.path.exists(bg_path):
+                # installed layout: assets next to script
+                bg_path = os.path.join(os.getcwd(), "assets", "background.jpg")
+            if not os.path.exists(bg_path):
+                self.container.pack(fill="both", expand=True)
+                return
+            img = Image.open(bg_path).resize((560, 720), Image.LANCZOS)
+            self._bg_photo = ImageTk.PhotoImage(img)
+            canvas = tk.Canvas(self.root, width=560, height=720, highlightthickness=0)
+            canvas.place(x=0, y=0, relwidth=1, relheight=1)
+            canvas.create_image(0, 0, image=self._bg_photo, anchor="nw")
+            # semi-transparent overlay for readability
+            canvas.create_rectangle(0, 0, 560, 720, fill="#000000", stipple="gray50", outline="")
+            self.container.place(relx=0.02, rely=0.02, relwidth=0.96, relheight=0.96)
+        except Exception:
+            try:
+                self.container.pack(fill="both", expand=True)
+            except Exception:
+                pass
 
     def _load_into_ui(self):
         c = self.cfg
