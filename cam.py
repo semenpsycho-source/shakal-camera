@@ -21,66 +21,146 @@ import numpy as np
 import pyvirtualcam
 
 # === НАСТРОЙКИ ШАКАЛИЗАЦИИ ===
-PIXEL_W, PIXEL_H = 120, 68   # Чем меньше цифры, тем крупнее пиксели (попробуйте 80x45 для хардкора)
-JPEG_QUALITY = 8             # Качество сжатия JPEG от 1 до 100 (ниже = больше артефактов и квадратов)
-COLOR_LEVELS = 6             # Количество оттенков на канал (меньше = эффект 8-битного GIF / постеризации)
-CONTRAST = 1.4               # Пережаренный контраст (1.0 = норма)
-TARGET_FPS = 12              # Искусственное ограничение кадров в секунду (ниже = больше слайд-шоу)
+PIXEL_W, PIXEL_H = 120, 68
+JPEG_QUALITY = 8
+COLOR_LEVELS = 6
+CONTRAST = 1.4
+TARGET_FPS = 12
 # =============================
 
 
-class FreshFrameReader:
-    def __init__(self, url):
-        self.cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.ret, self.frame = self.cap.read()
-        self.lock = threading.Lock()
-        self.running = True
-        threading.Thread(target=self._update, daemon=True).start()
-
-    def _update(self):
-        while self.running:
-            ret, frame = self.cap.read()
-            if ret:
-                with self.lock:
-                    self.ret = ret
-                    self.frame = frame
-            else:
-                time.sleep(0.01)
-
-    def read(self):
-        with self.lock:
-            return self.ret, self.frame.copy() if self.frame is not None else None
-
-
 def shakalize(frame, out_w, out_h):
-    # 1. Сжимаем в крошечное разрешение и растягиваем обратно без сглаживания (пикселизация)
     small = cv2.resize(frame, (PIXEL_W, PIXEL_H), interpolation=cv2.INTER_LINEAR)
-
-    # 2. Жесткое JPEG-пережатие (настоящие квадратные артефакты)
     _, enc = cv2.imencode('.jpg', small, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
     compressed = cv2.imdecode(enc, 1)
-
-    # 3. Урезание цветовой палитры (постеризация) и выкручивание контраста
     div = 256 // COLOR_LEVELS
     posterized = (compressed // div) * div
     fried = cv2.convertScaleAbs(posterized, alpha=CONTRAST, beta=-15)
-
-    # 4. Растягиваем обратно грубыми пикселями
     return cv2.resize(fried, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
 
 
 def main():
-    reader = FreshFrameReader(RTSP_URL)
-    width = int(reader.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-    height = int(reader.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
+    url = RTSP_URL
+    width = 640
+    height = 360
     frame_delay = 1.0 / TARGET_FPS
+
+    cap = None
+    latest = {
+        "frame": None,
+        "ret": False,
+        "lock": threading.Lock(),
+        "running": True,
+        "connected": False,
+        "error_logged": False,
+        "last_ok": 0.0,
+    }
+    reader_thread = [None]
+
+    def _open_cap():
+        nonlocal cap
+        try:
+            if cap is not None:
+                cap.release()
+        except Exception:
+            pass
+        new_cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+        try:
+            new_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            new_cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
+            new_cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+        except Exception:
+            pass
+        if not new_cap.isOpened():
+            return None
+        w = int(new_cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
+        h = int(new_cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
+        return new_cap, w, h
+
+    def _start_reader(c):
+        latest["running"] = True
+        latest["connected"] = True
+        latest["ret"] = False
+        latest["frame"] = None
+        latest["error_logged"] = False
+        latest["last_ok"] = time.time()
+
+        def _update():
+            while latest["running"]:
+                try:
+                    r, f = c.read()
+                except Exception:
+                    r, f = False, None
+                if r and f is not None:
+                    with latest["lock"]:
+                        latest["ret"] = True
+                        latest["frame"] = f
+                        latest["last_ok"] = time.time()
+                else:
+                    if not latest["error_logged"]:
+                        print("RTSP: обрыв потока, переподключение...")
+                        latest["error_logged"] = True
+                    latest["connected"] = False
+                    latest["running"] = False
+                    break
+                time.sleep(0.001)
+
+        t = threading.Thread(target=_update, daemon=True)
+        t.start()
+        reader_thread[0] = t
+
+    opened = _open_cap()
+    if opened is None:
+        print("RTSP: не удалось открыть поток, повтор...")
+    else:
+        cap, width, height = opened
+        _start_reader(cap)
+        print(f"Подключено: {width}x{height}")
 
     with pyvirtualcam.Camera(width=width, height=height, fps=30, backend="unitycapture") as cam:
         print(f"ШАКАЛ-КАМЕРА ЗАПУЩЕНА: {cam.device} ({width}x{height})")
+        last_reconnect = time.time()
         while True:
             start = time.time()
-            ret, frame = reader.read()
+
+            if not latest["connected"]:
+                if time.time() - last_reconnect < 2.5:
+                    print("Переподключение…", end="\r")
+                    time.sleep(0.1)
+                    continue
+                last_reconnect = time.time()
+                print("Переподключение…")
+                try:
+                    if cap is not None:
+                        cap.release()
+                except Exception:
+                    pass
+                opened = _open_cap()
+                if opened is None:
+                    if not latest["error_logged"]:
+                        print("RTSP: не удалось подключиться, повтор через 3 сек")
+                        latest["error_logged"] = True
+                    continue
+                cap, width, height = opened
+                latest["error_logged"] = False
+                _start_reader(cap)
+                print("RTSP: поток восстановлен")
+                continue
+
+            if time.time() - latest["last_ok"] > 5.0:
+                if not latest["error_logged"]:
+                    print("RTSP: таймаут кадров, переподключение...")
+                    latest["error_logged"] = True
+                latest["connected"] = False
+                latest["running"] = False
+                if reader_thread[0] is not None:
+                    reader_thread[0].join(timeout=2)
+                continue
+
+            with latest["lock"]:
+                ret = latest["ret"]
+                frame = latest["frame"].copy() if latest["frame"] is not None else None
+
             if ret and frame is not None:
                 bad_frame = shakalize(frame, width, height)
                 frame_rgb = cv2.cvtColor(bad_frame, cv2.COLOR_BGR2RGB)
