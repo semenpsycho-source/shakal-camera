@@ -96,10 +96,13 @@ def enumerate_cameras():
     for i in range(10):
         cap = cv2.VideoCapture(i)
         if cap.isOpened():
-            ret, _ = cap.read()
-            if ret:
-                result.append((i, f"Камера {i}"))
+            # Не требуем успешный read(): камера может быть занята другим процессом,
+            # но устройство всё равно показываем в списке.
+            result.append((i, f"Камера {i}"))
+        try:
             cap.release()
+        except Exception:
+            pass
     return result
 
 
@@ -511,12 +514,8 @@ class ShakalApp:
                 except Exception:
                     pass
             else:
+                # Веб-камера: открываем как раньше (без таймаутов и переподключения).
                 cap = cv2.VideoCapture(cfg["webcam_index"])
-                try:
-                    cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
-                    cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
-                except Exception:
-                    pass
                 if not cap.isOpened():
                     raise RuntimeError(
                         "Веб-камера не найдена или недоступна. Проверьте подключение и нажмите «Обновить»."
@@ -528,22 +527,22 @@ class ShakalApp:
                         ret, frame = cap.read()
                     except Exception:
                         ret, frame = False, None
-                    if not ret or frame is None:
-                        self._set_status("Веб-камера недоступна")
-                        time.sleep(1.0)
-                        continue
-                    try:
-                        bad = self._shakalize(frame, cfg, width, height)
-                        rgb = cv2.cvtColor(bad, cv2.COLOR_BGR2RGB)
-                        cam.send(rgb)
-                    except Exception as exc:
-                        print("Ошибка обработки кадра:", exc)
+                    if ret and frame is not None:
+                        try:
+                            bad = self._shakalize(frame, cfg, width, height)
+                            rgb = cv2.cvtColor(bad, cv2.COLOR_BGR2RGB)
+                            cam.send(rgb)
+                        except Exception as exc:
+                            print("Ошибка обработки кадра:", exc)
 
                     elapsed = time.time() - start
                     if elapsed < frame_delay:
                         time.sleep(frame_delay - elapsed)
 
-                cap.release()
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
         self._set_status("Остановлено")
 
